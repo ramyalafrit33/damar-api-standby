@@ -1,0 +1,169 @@
+"""Which instance runs the bots: a database lease, renewed every supervisor pass.
+
+Two API containers pointed at the same database must never both spawn a bot process:
+two processes polling the same Telegram token answer each other's updates and the bot
+breaks. So an instance runs bots only while it holds the ``runtime_leases`` row for the
+platform. The lease expires on its own if the holder dies, which is what makes the
+second instance take over automatically instead of needing anyone to promote it.
+
+The lease lives in the database both instances already share, so there is one clock
+(the database's rows) and one winner. An instance that is disabled with
+``DAMAR_BOT_RUNTIME_ENABLED=false`` never asks for it and never runs a bot.
+"""
+from __future__ import annotations
+
+import logging
+import os
+import socket
+import uuid
+from datetime import datetime, timedelta
+
+from sqlalchemy import or_, select, update
+from sqlalchemy.exc import IntegrityError
+
+from ...config import get_settings
+from ...db import SessionLocal
+from ...models import RuntimeLease, utcnow
+
+logger = logging.getLogger("damar.runtime.leadership")
+settings = get_settings()
+
+RUNTIME_LEASE_NAME = "bots"
+
+
+def default_holder() -> str:
+    """A name no other process can share: host, pid and a random suffix."""
+    return f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+
+
+class Leadership:
+    """Take, renew and give back the bot-runtime lease."""
+
+    def __init__(self, session_factory=SessionLocal, name: str | None = None,
+                 ttl_seconds: int | None = None, holder: str | None = None,
+                 clock=utcnow) -> None:
+        self.session_factory = session_factory
+        self.name = name or settings.runtime_lease_name or RUNTIME_LEASE_NAME
+        self.ttl_seconds = max(5, ttl_seconds if ttl_seconds is not None else settings.runtime_lease_seconds)
+        self.holder = holder or default_holder()
+        self._clock = clock
+        self._leader = False
+        self._expires_at: datetime | None = None
+
+    # ---------- state ----------
+    @property
+    def is_leader(self) -> bool:
+        return self._leader
+
+    @property
+    def expires_at(self) -> datetime | None:
+        return self._expires_at
+
+    def _win(self, until: datetime) -> bool:
+        if not self._leader:
+            logger.info("acquired the bot runtime lease %r as %s", self.name, self.holder)
+        self._leader = True
+        self._expires_at = until
+        return True
+
+    def _lose(self, reason: str) -> bool:
+        if self._leader:
+            logger.warning("lost the bot runtime lease %r: %s", self.name, reason)
+        self._leader = False
+        self._expires_at = None
+        return False
+
+    # ---------- lease ----------
+    def acquire(self) -> bool:
+        """Try to take or renew the lease. True means this instance may run bots."""
+        now = self._clock()
+        until = now + timedelta(seconds=self.ttl_seconds)
+        session = self.session_factory()
+        try:
+            taken = session.execute(
+                update(RuntimeLease)
+                .where(RuntimeLease.name == self.name)
+                .where(or_(RuntimeLease.holder == self.holder, RuntimeLease.expires_at <= now))
+                .values(holder=self.holder, expires_at=until, updated_at=now)
+                .execution_options(synchronize_session=False)
+            ).rowcount
+            if taken:
+                session.commit()
+                return self._win(until)
+            # No row was updated: either another instance holds a live lease, or this is
+            # the very first start and the row does not exist yet.
+            exists = session.execute(
+                select(RuntimeLease.name).where(RuntimeLease.name == self.name)
+            ).first()
+            if exists is None:
+                session.add(RuntimeLease(name=self.name, holder=self.holder, expires_at=until, updated_at=now))
+                try:
+                    session.commit()
+                except IntegrityError:
+                    session.rollback()
+                    return self._lose("another instance created the lease first")
+                return self._win(until)
+            session.commit()
+            return self._lose("another instance holds the lease")
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    def release(self) -> None:
+        """Give the lease up now, so the other instance can take over without waiting."""
+        session = self.session_factory()
+        try:
+            session.execute(
+                update(RuntimeLease)
+                .where(RuntimeLease.name == self.name)
+                .where(RuntimeLease.holder == self.holder)
+                .values(expires_at=self._clock())
+                .execution_options(synchronize_session=False)
+            )
+            session.commit()
+        except Exception:  # noqa: BLE001 - shutdown must never raise
+            session.rollback()
+            logger.exception("could not release the bot runtime lease")
+        finally:
+            session.close()
+        self._lose("released")
+
+    def holder_of(self) -> str | None:
+        """Who holds the lease right now, as recorded in the database."""
+        session = self.session_factory()
+        try:
+            row = session.execute(
+                select(RuntimeLease.holder, RuntimeLease.expires_at).where(RuntimeLease.name == self.name)
+            ).first()
+            if row is None:
+                return None
+            holder, expires_at = row
+            return holder if expires_at > self._clock() else None
+        finally:
+            session.close()
+
+
+class RuntimeGate:
+    """Whether this process may run bots at all, and whether it currently holds the lease."""
+
+    def __init__(self, leadership: Leadership | None = None, enabled: bool | None = None) -> None:
+        self.leadership = leadership or Leadership()
+        self.enabled = settings.bot_runtime_enabled if enabled is None else enabled
+
+    @property
+    def can_run_bots(self) -> bool:
+        return self.enabled and self.leadership.is_leader
+
+    def refresh(self) -> bool:
+        if not self.enabled:
+            return False
+        return self.leadership.acquire()
+
+    def release(self) -> None:
+        if self.enabled:
+            self.leadership.release()
+
+
+runtime_gate = RuntimeGate()
