@@ -1,0 +1,36 @@
+# Render Blueprint for the DAMAR BOT HOSTING API.
+#
+# Free plan, Docker runtime, Frankfurt (the same region as the Neon database), and the
+# health check pointed at /healthz. Secrets are marked sync: false so Render asks for
+# them once in the dashboard and they are never written into this repository.
+services:
+  - type: web
+    name: damar-api
+    runtime: docker
+    plan: free
+    region: frankfurt
+    branch: main
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: DAMAR_DATABASE_URL
+        sync: false
+      - key: DAMAR_JWT_SECRET
+        sync: false
+      - key: DAMAR_DATA_DIR
+        value: /data
+      - key: DAMAR_RUNTIME
+        value: local
+      - key: DAMAR_TRUST_PROXY_HEADERS
+        value: "true"
+      - key: DAMAR_DEV_RETURN_RESET_TOKEN
+        value: "false"
+      - key: DAMAR_RUN_WATCHDOG
+        value: "true"
+      - key: DAMAR_TRIAL_MINUTES
+        value: "30"
+      - key: DAMAR_MAX_RELEASE_MB
+        value: "40"
+      - key: DAMAR_RELEASE_KEEP
+        value: "2"
