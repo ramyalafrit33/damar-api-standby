@@ -74,6 +74,9 @@ class RuntimeManager:
         bot.last_started_at = utcnow()
         bot.stopped_at = None
         bot.restarting_since = None
+        # A running bot must not carry the previous failure's traceback: in the app and in
+        # the row it reads as a live error on a bot that is fine.
+        bot.last_error = ""
         grace = self._startup_grace()
         if grace <= 0:
             bot.status = BotStatus.RUNNING
