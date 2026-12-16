@@ -6,7 +6,7 @@ import shutil
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from sqlalchemy import delete, select
 
@@ -638,17 +638,31 @@ class RuntimeManager:
             db.close()
 
     def _failure_lines(self, bot: Bot) -> list[str]:
-        """The bot's own last words, from the runner, after the last process start."""
+        """This attempt's own last words, and nothing from an earlier run.
+
+        Two filters, because a park is decided seconds after a start and an old traceback
+        must never be read as this attempt's cause: nothing older than the last start we
+        observed running, and nothing older than a short window. Only what follows this
+        attempt's own start marker counts. An attempt that has written nothing yet is not
+        evidence of a terminal failure, so it returns no lines and the failure ceiling
+        bounds the silence instead of a guess.
+        """
         try:
-            lines = [text for _, _, text in self.runner.logs(self.spec_for(bot), since=None, tail=80)]
+            entries = list(self.runner.logs(self.spec_for(bot), since=None, tail=80))
         except Exception:  # noqa: BLE001 - diagnostics must never break supervision
             logger.warning("could not read the tail of bot %s logs", bot.id, exc_info=True)
             return []
+        window_start = utcnow() - timedelta(seconds=300)
+        if bot.last_started_at is not None and bot.last_started_at > window_start:
+            window_start = bot.last_started_at
+        entries = [entry for entry in entries if entry[0] >= window_start]
         start = -1
-        for index, line in enumerate(lines):
-            if line.startswith("--- process start"):
+        for index, (_, _, text) in enumerate(entries):
+            if text.startswith("--- process start"):
                 start = index
-        return lines[start + 1:] if start >= 0 else lines
+        if start < 0:
+            return []
+        return [text for _, _, text in entries[start + 1:]]
 
     def _park(self, db, bot: Bot, message: str, detail: str = "") -> None:
         """Stop wanting a bot that cannot start, and say why in one line a person can act on."""
