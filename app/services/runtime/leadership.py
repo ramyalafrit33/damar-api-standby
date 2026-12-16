@@ -152,6 +152,29 @@ class RuntimeGate:
         self.leadership = leadership or Leadership()
         self.enabled = settings.bot_runtime_enabled if enabled is None else enabled
 
+        # A bot runtime must never run on a database the other instances do not share.
+        # Two local sqlite files mean two separate 'bots' lease rows, so both instances
+        # believe they are the holder and the same bot runs twice. Refuse loudly instead.
+        _db = (settings.database_url or "").strip()
+        _allow_sqlite = (os.environ.get("DAMAR_ALLOW_SQLITE") or os.environ.get("ALLOW_SQLITE") or "").strip().lower() in ("1", "true", "yes")
+        if self.enabled and _db.lower().startswith("sqlite") and not _allow_sqlite:
+            logger.error(
+                "REFUSING TO RUN BOTS: DATABASE_URL is not set, so this instance is on a local "
+                "sqlite file (%s). Bots on a local database are invisible to the other instances "
+                "and would run twice. Set DAMAR_DATABASE_URL to the shared database, or set "
+                "DAMAR_ALLOW_SQLITE=1 for local development.",
+                _db,
+            )
+            self.enabled = False
+        _expected = (os.environ.get("DAMAR_EXPECTED_DB_HOST") or os.environ.get("EXPECTED_DB_HOST") or "").strip()
+        if self.enabled and _expected and _expected not in _db:
+            logger.error(
+                "REFUSING TO RUN BOTS: this instance is on a database that does not match "
+                "DAMAR_EXPECTED_DB_HOST=%r, so its lease would not exclude the other hosts.",
+                _expected,
+            )
+            self.enabled = False
+
     @property
     def can_run_bots(self) -> bool:
         return self.enabled and self.leadership.is_leader
