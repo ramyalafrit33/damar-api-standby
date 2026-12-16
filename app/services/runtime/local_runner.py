@@ -275,14 +275,15 @@ class LocalRunner(Runner):
         }
         (spec.work_dir / "tmp").mkdir(exist_ok=True)
 
-        mem_bytes = max(spec.memory_limit_mb, 64) * 1024 * 1024
-
         max_files = max(int(getattr(settings, "bot_max_files", 1024) or 1024), 256)
         max_processes = int(getattr(settings, "bot_max_processes", 0) or 0)
 
         def _limits() -> None:  # pragma: no cover - executed in the child
             os.setsid()
-            resource.setrlimit(resource.RLIMIT_AS, (mem_bytes, mem_bytes))
+            # No RLIMIT_AS. Pinning the address space to memory_limit_mb also pinned every
+            # child the bot spawns, and a dynamically linked one like ffmpeg died at exec
+            # with "failed to map segment from shared object" long before it used that much
+            # memory. The container's cgroup is the real ceiling; this only broke children.
             try:
                 resource.setrlimit(resource.RLIMIT_NOFILE, (max_files, max_files))
             except (ValueError, OSError):
