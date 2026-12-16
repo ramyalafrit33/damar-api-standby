@@ -134,7 +134,10 @@ class Settings:
     supervisor_interval_seconds: int = field(default_factory=lambda: _env_int("SUPERVISOR_INTERVAL_SECONDS", 2))
     restart_backoff_start: int = field(default_factory=lambda: _env_int("RESTART_BACKOFF_START", 2))
     restart_backoff_max: int = field(default_factory=lambda: _env_int("RESTART_BACKOFF_MAX", 60))
-    healthy_uptime_reset: int = field(default_factory=lambda: _env_int("HEALTHY_UPTIME_RESET", 60))
+    # How long a bot must stay up before its failure count is forgiven. This box runs at
+    # 25% CPU and a bot can take over a minute to reach its first network call, so a
+    # 60-second window forgave a bot that died at 90s and the ceiling never applied.
+    healthy_uptime_reset: int = field(default_factory=lambda: _env_int("HEALTHY_UPTIME_RESET", 300))
     # A failure a retry could plausibly fix may loop, but not forever: after this many
     # consecutive failed starts the bot is parked with one line the owner can act on.
     bot_failure_ceiling: int = field(default_factory=lambda: _env_int("BOT_FAILURE_CEILING", 8))
