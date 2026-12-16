@@ -12,11 +12,14 @@ The lease lives in the database both instances already share, so there is one cl
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import socket
+import urllib.error
+import urllib.request
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError
@@ -145,11 +148,120 @@ class Leadership:
             session.close()
 
 
+
+
+# --------------------------------------------------------------------------- cloudflare
+#
+# The lease row in Postgres keeps the database awake: it is renewed every supervisor
+# pass, so Neon never sees the five idle minutes it needs to suspend, and a free project
+# burns its monthly compute hours in about two thirds of a month. Moving the lease to
+# Cloudflare takes the one always-on write off the database, so Neon sleeps whenever
+# nobody is using it. Same semantics: one holder, a ~30 s expiry, automatic takeover.
+#
+# The backend is selectable with DAMAR_LEASE_BACKEND (postgres, the default, or
+# cloudflare) so the database lease stays as the fallback if the Cloudflare one misbehaves.
+
+
+class CloudflareLeadership:
+    """The same lease, held by a Cloudflare Durable Object instead of a database row.
+
+    Fails closed: if the lease service cannot be reached, this instance does not run
+    bots. Two holders polling one Telegram token break the bot, so an unconfirmed lease
+    must never be treated as held.
+    """
+
+    def __init__(self, url: str | None = None, secret: str | None = None, name: str | None = None,
+                 ttl_seconds: int | None = None, holder: str | None = None, clock=utcnow,
+                 timeout: float = 5.0) -> None:
+        self.url = (url or settings.lease_url or "").rstrip("/")
+        self.secret = secret if secret is not None else settings.lease_secret
+        self.name = name or settings.runtime_lease_name or RUNTIME_LEASE_NAME
+        self.ttl_seconds = max(5, ttl_seconds if ttl_seconds is not None else settings.runtime_lease_seconds)
+        self.holder = holder or default_holder()
+        self._clock = clock
+        self._timeout = timeout
+        self._leader = False
+        self._expires_at: datetime | None = None
+
+    @property
+    def is_leader(self) -> bool:
+        return self._leader
+
+    @property
+    def expires_at(self) -> datetime | None:
+        return self._expires_at
+
+    def _call(self, action: str, **extra) -> dict | None:
+        if not self.url:
+            logger.warning("the Cloudflare lease is selected but DAMAR_LEASE_URL is empty")
+            return None
+        body = json.dumps({"action": action, "name": self.name, "holder": self.holder,
+                           "ttl": self.ttl_seconds, **extra}).encode()
+        request = urllib.request.Request(
+            self.url,
+            data=body,
+            method="POST",
+            headers={"content-type": "application/json", "x-damar-lease": self.secret or ""},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self._timeout) as response:
+                return json.loads(response.read().decode() or "{}")
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            logger.warning("the Cloudflare lease is unreachable: %s", exc)
+            return None
+
+    def _win(self, expires_at: datetime | None) -> bool:
+        if not self._leader:
+            logger.info("acquired the bot runtime lease %r as %s", self.name, self.holder)
+        self._leader = True
+        self._expires_at = expires_at or (self._clock() + timedelta(seconds=self.ttl_seconds))
+        return True
+
+    def _lose(self, reason: str) -> bool:
+        if self._leader:
+            logger.warning("lost the bot runtime lease %r: %s", self.name, reason)
+        self._leader = False
+        self._expires_at = None
+        return False
+
+    def acquire(self) -> bool:
+        answer = self._call("acquire")
+        if answer is None:
+            # Fail closed: no confirmation, no bots.
+            return self._lose("the lease service could not be reached")
+        if not answer.get("granted"):
+            holder = answer.get("holder") or "another instance"
+            return self._lose(f"another instance holds the lease ({holder})")
+        expires = answer.get("expires_at")
+        until = None
+        if isinstance(expires, (int, float)):
+            until = datetime.fromtimestamp(float(expires), tz=timezone.utc).replace(tzinfo=None)
+        return self._win(until)
+
+    def release(self) -> None:
+        self._call("release")
+        self._lose("released")
+
+    def holder_of(self) -> str | None:
+        answer = self._call("holder")
+        return (answer or {}).get("holder") or None
+
+
+def make_leadership(backend: str | None = None, **kwargs):
+    """Pick the lease backend. Postgres stays the default; Cloudflare is opt-in."""
+    choice = (backend or settings.lease_backend or "postgres").strip().lower()
+    if choice == "cloudflare":
+        return CloudflareLeadership(**kwargs)
+    if choice != "postgres":
+        logger.warning("unknown DAMAR_LEASE_BACKEND %r; using the database lease", choice)
+    return Leadership(**kwargs)
+
+
 class RuntimeGate:
     """Whether this process may run bots at all, and whether it currently holds the lease."""
 
-    def __init__(self, leadership: Leadership | None = None, enabled: bool | None = None) -> None:
-        self.leadership = leadership or Leadership()
+    def __init__(self, leadership: Leadership | CloudflareLeadership | None = None, enabled: bool | None = None) -> None:
+        self.leadership = leadership or make_leadership()
         self.enabled = settings.bot_runtime_enabled if enabled is None else enabled
 
         # A bot runtime must never run on a database the other instances do not share.
