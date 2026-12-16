@@ -110,3 +110,26 @@ Both a click and Enter have been observed to work, and both have been observed t
 honest record is that the commit dialog is flaky, not that one input method is the rule. When the
 button does nothing, do not hunt for a different key or click target: check whether any other button
 on the page responds, and if the page is inert, reopen it in a fresh session.
+
+## The front door is the only honest surface
+
+`damar-api` is a frozen bundle that cannot be re-pushed, so two contract violations it produces are
+repaired in `damar-frontdoor` on the way out, in `shapedJsonResponse`:
+
+- Every Postgres timestamp comes out as `2026-12-16 18:24:22.73`. The Android app parses
+  `yyyy-MM-dd'T'HH:mm:ss` and force-unwraps the result, so a space where the T belongs is a null date
+  and a crash on the active-subscription screen. The door rewrites the named datetime fields to
+  `2026-12-16T18:24:22`: same UTC wall clock, sub-second part dropped, no trailing Z.
+- `plans.allowed_languages` is a `json` column serialised as a JSON *string*; the contract says an
+  array of strings. The door parses it into a real array.
+
+Two rules follow.
+
+1. **Test through the door.** `https://damar-frontdoor.ramyalafrit33.workers.dev` is the only surface
+   that matches the contract. A direct call to `damar-api.ramyalafrit33.workers.dev` still returns
+   SQL-style timestamps and the string `allowed_languages`, so a smoke script pointed at it will
+   either miss these bugs or report them as new ones.
+2. **The rewrite matches field names, not values.** `DATETIME_FIELDS` in the worker lists the
+   datetime columns read off the Neon schema. Anything not on that list passes through byte for
+   byte, so a bot's log line containing `2026-12-16 18:00:00` comes back exactly as the bot printed
+   it. `bot_logs.ts` is deliberately not on the list. A new datetime column is one line in that set.
