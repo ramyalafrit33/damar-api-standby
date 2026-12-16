@@ -259,6 +259,7 @@ class CloudflareLeadership:
 def make_leadership(backend: str | None = None, **kwargs):
     """Pick the lease backend. Postgres stays the default; Cloudflare is opt-in."""
     choice = (backend or _lease_setting("LEASE_BACKEND") or "postgres").strip().lower()
+    logger.info("bot runtime lease backend selected: %s", choice)
     if choice == "cloudflare":
         return CloudflareLeadership(**kwargs)
     if choice != "postgres":
