@@ -11,10 +11,8 @@ TERMINAL_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
     (
         (
             "invalidtoken",
-            "was rejected by the server",
             "invalid bot token",
-            "unauthorized",
-            "401: unauthorized",
+            "telegram.error.unauthorized",
             "telegram.error.forbidden",
         ),
         "Telegram rejected this bot's token. Create a new one in BotFather and update it here.",
