@@ -191,6 +191,15 @@ class LocalRunner(Runner):
             self._write_state(spec, {"pid": lock_pid, "running": True, "exit_code": None})
             return f"local-{lock_pid}"
         self.remove(spec)
+        if spec.language == "python" and not (spec.work_dir / "venv").exists():
+            if (spec.src_dir / "requirements.txt").is_file():
+                # A bot that was never deployed on this host has no environment yet, so a
+                # plain start would run it on a bare interpreter and die on the first
+                # third-party import. Build the environment here instead, once.
+                try:
+                    self.build(spec, lambda stream, text: self._append_log(spec, stream, text))
+                except Exception as exc:  # noqa: BLE001 - reported in the bot log below
+                    self._append_log(spec, "system", "dependency install failed: " + str(exc))
         if spec.language == "python":
             venv_python = spec.work_dir / "venv" / "bin" / "python"
             # No shared interpreter: a bot either has its own environment or runs on
