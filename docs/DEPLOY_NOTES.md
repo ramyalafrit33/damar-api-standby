@@ -29,3 +29,68 @@ Two more facts worth keeping:
 - The box is capped at 25% CPU. A pip install takes minutes and a bot can take over a
   minute to reach its first network call, so never judge a start from the first ten
   seconds.
+
+---
+
+# DAMAR deploy notes
+
+Things that cost us a night. Read before touching the Workers, the front door, or the smoke suite.
+
+## The smoke suite leaves production state behind if it times out
+
+`api/smoke_full.sh` creates real rows: a user, its trial and refresh tokens, a notification, two
+payment proofs, an activation code, and a **release row plus its stored blob**. It deletes all of
+them at the end.
+
+If the run is killed mid-suite (a tool timeout, a dropped shell, a laptop sleeping), the cleanup
+never runs and the artifacts stay live. That is exactly how version code `999` ("smoke") ended up
+as the active `user` release on 2026-12-16, which made every app launch report an update to a test
+artifact.
+
+Rules that follow from it:
+
+- The release upload check runs **last**, or cleanup runs from an `EXIT` trap, so a timeout cannot
+  strand a release row.
+- After any interrupted run, check the residue before anything else:
+  `select * from app_releases order by created_at desc;` and `select * from users where email like 'smoke-%';`
+- The suite's own residue query prints counts at the end. If you never saw that line, assume the
+  cleanup did not run.
+
+## Front door
+
+- `BACKENDS` is a **plain-text binding with a 5.1 kB hard limit**. Long per-row notes silently turn
+  into a deploy failure: `Text binding 'BACKENDS' is too large`. Notes are one line each for a
+  reason. If you add a backend, trim a note.
+- A `*/` sequence inside a block comment in `worker.js` breaks the build with
+  **"Unterminated string literal"**, which reads like a JavaScript bug and is not. Use `//`.
+- Path entries in a backend row:
+  - plain `/a/b` matches that path **and its subpaths**;
+  - `/a/*/start` matches one segment in the wildcard position;
+  - `=/a/b` (leading `=`) matches that path **exactly**. Use it whenever a route has subroutes that
+    belong to a different backend: `=/api/v1/users/me` must not swallow `/api/v1/users/me/avatar`.
+- A backend that answers 5xx is treated as a failure and the chain fails over. A 503 carrying
+  `Retry-After` is kept and returned if nothing else can serve the route.
+
+## Auth routes: one argon2 route per small Worker
+
+`damar-auth` (login), `damar-register` (signup + trial), `damar-password` (change-password) are
+separate Workers on purpose. Two argon2 routes in one module failed under a burst of calls while
+each single call fit. Do not merge them back.
+
+A Worker cannot reach another Worker in the same account by its `workers.dev` URL, and a service
+binding charges the callee's CPU to the caller. That is why the front door **proxies** these routes
+instead of redirecting: a redirect depends on the app re-sending a POST body across origins.
+
+## Tokens
+
+Every Worker and host that signs or verifies a JWT must use the same `JWT_SECRET`. When two of them
+disagreed, login answered 200 and every authenticated route answered 401: the platform looked
+broken while each individual test passed. `smoke_full.sh` has a permanent check for it.
+
+## Seams that bite
+
+- Neon returns `bytea` as `\x<hex>` and every column as text: `is_active` is `"t"`/`"f"`.
+  `atob` on bytea and `if (row.is_active)` are both silent bugs.
+- `bots.env_vars` is `json`, not `jsonb`: the `||` merge operator needs casts on both sides.
+- A Worker cannot fetch a Cloudflare-fronted **raw IP**: it answers `403 error code: 1003`.
+  Do not build inbound routes to a host that has no hostname.
