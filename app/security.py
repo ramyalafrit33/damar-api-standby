@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import secrets
+import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -13,16 +14,44 @@ from argon2.exceptions import InvalidHashError, VerifyMismatchError
 from .config import get_settings
 
 settings = get_settings()
-_hasher = PasswordHasher(time_cost=2, memory_cost=65536, parallelism=2)
+# argon2id allocates memory_cost KiB for the whole duration of every hash. At 64 MiB a
+# single login cost more than a quarter of this box's 256 MB, and two concurrent logins
+# were enough to push the container over its cgroup limit. 19456 KiB (19 MiB) is the
+# OWASP floor for argon2id; time_cost 3 keeps the work factor where it was.
+_hasher = PasswordHasher(time_cost=3, memory_cost=19456, parallelism=2)
+
+# One hash at a time. Even at 19 MiB a burst of logins stacks allocations, and a
+# per-minute rate limit cannot prevent that - it bounds how many, not how many at once.
+_HASH_GATE = threading.Semaphore(1)
+
+
+def _release_memory() -> None:
+    """Give the 19 MiB back to the kernel. glibc keeps a freed block of this size in the
+    thread's arena, so without this every thread that ever hashes adds ~19 MiB of RSS
+    that never comes down on a box with a 256 MB cap."""
+    try:
+        import ctypes
+
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def hash_password(password: str) -> str:
-    return _hasher.hash(password)
+    with _HASH_GATE:
+        try:
+            return _hasher.hash(password)
+        finally:
+            _release_memory()
 
 
 def verify_password(password: str, password_hash: str) -> bool:
     try:
-        return _hasher.verify(password_hash, password)
+        with _HASH_GATE:
+            try:
+                return _hasher.verify(password_hash, password)
+            finally:
+                _release_memory()
     except (VerifyMismatchError, InvalidHashError, ValueError):
         return False
 

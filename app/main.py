@@ -30,6 +30,13 @@ logging.basicConfig(
     level=os.environ.get("DAMAR_LOG_LEVEL", "INFO").upper(),
     format="%(asctime)s %(levelname)s %(name)s %(message)s",
 )
+
+# Before anything else can fail: put the reason for a death on disk, where the panel
+# can read it after the fact. Never raises; a diagnostics problem must not stop boot.
+from .diagnostics import install as _install_diagnostics  # noqa: E402
+
+_install_diagnostics()
+
 logger = logging.getLogger("damar")
 
 

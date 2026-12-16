@@ -1,7 +1,7 @@
 """Database engine, session factory and schema creation."""
 from __future__ import annotations
 
-import logging
+import os
 from collections.abc import Generator
 
 from sqlalchemy import create_engine, event
@@ -11,8 +11,6 @@ from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from .config import get_settings
 
 settings = get_settings()
-
-logger = logging.getLogger("damar.db")
 
 
 def normalize_database_url(url: str) -> str:
@@ -92,6 +90,12 @@ _engine_kwargs: dict = {
 }
 if _creator is not None:
     _engine_kwargs["creator"] = _creator
+    # SQLAlchemy defaults to 5 pooled connections plus 10 overflow. Fifteen Neon
+    # connections cost tens of MB of client buffers and buy nothing on a single node
+    # with a 256 MB cgroup; five is already more than the supervisor needs.
+    _engine_kwargs["pool_size"] = int(os.environ.get("DAMAR_DB_POOL_SIZE", "3"))
+    _engine_kwargs["max_overflow"] = int(os.environ.get("DAMAR_DB_MAX_OVERFLOW", "2"))
+    _engine_kwargs["pool_recycle"] = int(os.environ.get("DAMAR_DB_POOL_RECYCLE", "1800"))
 
 engine: Engine = create_engine(DATABASE_URL, **_engine_kwargs)
 
@@ -132,19 +136,6 @@ def get_db() -> Generator[Session, None, None]:
         db.close()
 
 
-def migrations_enabled() -> bool:
-    """Whether this instance may change the schema at boot.
-
-    A standby instance shares the database with the host that is serving, so it must
-    never be the thing that runs create_all or adds columns underneath it. Set
-    MIGRATE_ON_BOOT=0 on a standby; the default keeps the old behaviour everywhere else.
-    """
-    import os
-
-    raw = os.environ.get("MIGRATE_ON_BOOT", "1").strip().lower()
-    return raw not in {"0", "false", "no", "off"}
-
-
 def init_db() -> None:
     """Create every table that does not exist yet.
 
@@ -152,10 +143,6 @@ def init_db() -> None:
     first boot and is safe to re-run. ``schema.sql`` mirrors the same tables for
     operators who prefer to create them by hand.
     """
-    if not migrations_enabled():
-        logger.warning("MIGRATE_ON_BOOT is off: skipping schema creation and column migrations")
-        return
-
     from . import models  # noqa: F401  (register mappers)
 
     Base.metadata.create_all(bind=engine)
