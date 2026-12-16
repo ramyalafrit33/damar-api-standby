@@ -1,8 +1,10 @@
 """Liveness and readiness probes."""
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
+from pathlib import Path
 
 from fastapi import APIRouter, Depends
 from sqlalchemy import text
@@ -36,7 +38,25 @@ def build_id() -> str:
 
 @router.get("/healthz")
 def healthz() -> dict:
-    return {"status": "ok", "version": settings.version, "build": build_id()}
+    return {
+        "status": "ok",
+        "version": settings.version,
+        "build": build_id(),
+        # The hash of the supervisor file this process actually imported. A patch is only
+        # live if this matches the file it was written to, so the running app says which
+        # copy of the code it is executing instead of leaving it to inference.
+        "supervisor_sha256_16": _supervisor_digest(),
+    }
+
+
+def _supervisor_digest() -> str:
+    from ..services.runtime import manager as runtime_manager_module
+
+    path = getattr(runtime_manager_module, "__file__", "") or ""
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
+    except OSError:
+        return "unreadable"
 
 
 @router.get("/readyz")
