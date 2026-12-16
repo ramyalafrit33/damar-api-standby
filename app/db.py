@@ -136,6 +136,17 @@ def get_db() -> Generator[Session, None, None]:
         db.close()
 
 
+def migrations_enabled() -> bool:
+    """Whether this instance may change the schema at boot.
+
+    A standby shares the database with the host that is serving, so it must never be
+    the one that runs create_all or adds columns underneath it. Set MIGRATE_ON_BOOT=0
+    on a standby; the default keeps the old behaviour everywhere else.
+    """
+    raw = os.environ.get("MIGRATE_ON_BOOT", "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
 def init_db() -> None:
     """Create every table that does not exist yet.
 
@@ -143,6 +154,14 @@ def init_db() -> None:
     first boot and is safe to re-run. ``schema.sql`` mirrors the same tables for
     operators who prefer to create them by hand.
     """
+    if not migrations_enabled():
+        import logging
+
+        logging.getLogger("damar.db").warning(
+            "MIGRATE_ON_BOOT is off: skipping schema creation and column migrations"
+        )
+        return
+
     from . import models  # noqa: F401  (register mappers)
 
     Base.metadata.create_all(bind=engine)
@@ -171,6 +190,8 @@ def _ensure_columns() -> None:
             conn.execute(text("ALTER TABLE users ADD COLUMN telegram_id VARCHAR(32)"))
         if "signup_ip" not in columns:
             conn.execute(text("ALTER TABLE users ADD COLUMN signup_ip VARCHAR(64)"))
+        if "account_no" not in columns:
+            conn.execute(text("ALTER TABLE users ADD COLUMN account_no INTEGER"))
         try:
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_users_device_id ON users (device_id)"))
         except Exception:  # noqa: BLE001
@@ -201,4 +222,68 @@ def _ensure_columns() -> None:
         try:
             conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_google_sub ON users (google_sub)"))
         except Exception:  # noqa: BLE001 - index may already exist under another name
+            pass
+        try:
+            conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_account_no ON users (account_no)"))
+        except Exception:  # noqa: BLE001
+            pass
+    _backfill_account_numbers()
+    _ensure_account_sequence()
+
+
+def _backfill_account_numbers() -> None:
+    """Give every account that predates account_no a stable number, oldest first.
+
+    Ordering by created_at means the numbers never move afterwards: this only touches
+    rows where account_no IS NULL, so a second boot changes nothing.
+    """
+    from sqlalchemy import text
+
+    session = SessionLocal()
+    try:
+        missing = session.execute(
+            text("SELECT id FROM users WHERE account_no IS NULL ORDER BY created_at ASC, id ASC")
+        ).fetchall()
+        if not missing:
+            return
+        current = session.execute(
+            text("SELECT COALESCE(MAX(account_no), 1000) FROM users")
+        ).scalar() or 1000
+        for (user_id,) in missing:
+            current += 1
+            session.execute(
+                text("UPDATE users SET account_no = :n WHERE id = :i"),
+                {"n": current, "i": user_id},
+            )
+        session.commit()
+    finally:
+        session.close()
+
+
+def _ensure_account_sequence() -> None:
+    """Let the database number new accounts itself, starting after the highest in use.
+
+    Copied from scripts/migrations/2026-12-16_accounts.sql. The sequence is what stops two
+    simultaneous registrations from colliding, and setval keeps it above the numbers the
+    backfill has just handed out, so a new account never takes a number already in use.
+    SQLite has no sequences: there the backfill alone numbers rows, and this does nothing.
+    """
+    from sqlalchemy import text
+
+    with engine.begin() as conn:
+        try:
+            conn.execute(text("CREATE SEQUENCE IF NOT EXISTS users_account_no_seq"))
+            conn.execute(
+                text(
+                    "ALTER TABLE users ALTER COLUMN account_no "
+                    "SET DEFAULT nextval('users_account_no_seq')"
+                )
+            )
+            conn.execute(
+                text(
+                    "SELECT setval('users_account_no_seq', "
+                    "GREATEST((SELECT COALESCE(MAX(account_no), 1000) FROM users), 1000))"
+                )
+            )
+        except Exception:  # noqa: BLE001 - SQLite: no sequences, the backfill numbers rows
             pass
