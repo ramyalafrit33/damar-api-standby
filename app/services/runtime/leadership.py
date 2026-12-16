@@ -34,6 +34,15 @@ settings = get_settings()
 RUNTIME_LEASE_NAME = "bots"
 
 
+def _lease_setting(name: str) -> str:
+    """A lease setting from config when it is declared there, else straight from the
+    environment, so this module works on a config.py that predates these settings."""
+    value = getattr(settings, name.lower(), "")
+    if value:
+        return str(value)
+    return os.environ.get(f"DAMAR_{name}", "") or ""
+
+
 def default_holder() -> str:
     """A name no other process can share: host, pid and a random suffix."""
     return f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
@@ -173,8 +182,8 @@ class CloudflareLeadership:
     def __init__(self, url: str | None = None, secret: str | None = None, name: str | None = None,
                  ttl_seconds: int | None = None, holder: str | None = None, clock=utcnow,
                  timeout: float = 5.0) -> None:
-        self.url = (url or settings.lease_url or "").rstrip("/")
-        self.secret = secret if secret is not None else settings.lease_secret
+        self.url = (url or _lease_setting("LEASE_URL") or "").rstrip("/")
+        self.secret = secret if secret is not None else _lease_setting("LEASE_SECRET")
         self.name = name or settings.runtime_lease_name or RUNTIME_LEASE_NAME
         self.ttl_seconds = max(5, ttl_seconds if ttl_seconds is not None else settings.runtime_lease_seconds)
         self.holder = holder or default_holder()
@@ -249,7 +258,7 @@ class CloudflareLeadership:
 
 def make_leadership(backend: str | None = None, **kwargs):
     """Pick the lease backend. Postgres stays the default; Cloudflare is opt-in."""
-    choice = (backend or settings.lease_backend or "postgres").strip().lower()
+    choice = (backend or _lease_setting("LEASE_BACKEND") or "postgres").strip().lower()
     if choice == "cloudflare":
         return CloudflareLeadership(**kwargs)
     if choice != "postgres":
