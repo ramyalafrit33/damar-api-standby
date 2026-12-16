@@ -70,5 +70,34 @@ def readyz(db: Session = Depends(get_db)) -> dict:
         "runtime": manager.runner.name,
         "disk_free_mb": round(disk.free / (1024 * 1024), 1),
         # Bots that build audio (WAV -> Telegram voice note) rely on the image's ffmpeg.
-        "ffmpeg": shutil.which("ffmpeg") is not None,
+        # A file called ffmpeg on PATH proves nothing; report whether it actually runs.
+        "ffmpeg": _ffmpeg_works(),
     }
+
+
+_FFMPEG_PROBE: dict = {"at": 0.0, "ok": False}
+
+
+def _ffmpeg_works() -> bool:
+    """True only when ffmpeg runs, not when a binary of that name exists.
+
+    This host once had /usr/bin/ffmpeg present and unable to map its own libraries, so
+    readiness said ready while every conversion failed. Probed at most once a minute,
+    because readyz is polled and the box has a small CPU budget.
+    """
+    import subprocess
+    import time
+
+    now = time.monotonic()
+    if now - float(_FFMPEG_PROBE.get("at") or 0) < 60:
+        return bool(_FFMPEG_PROBE.get("ok"))
+    exe = shutil.which("ffmpeg")
+    ok = False
+    if exe:
+        try:
+            proc = subprocess.run([exe, "-version"], capture_output=True, timeout=15)
+            ok = proc.returncode == 0
+        except Exception:  # noqa: BLE001 - a probe must never break readiness
+            ok = False
+    _FFMPEG_PROBE.update({"at": now, "ok": ok})
+    return ok
