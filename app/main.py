@@ -105,8 +105,53 @@ def _watchdog_loop() -> None:
             logger.exception("watchdog tick failed")
 
 
+def _log_build_identity() -> None:
+    """Say at boot which files on disk this process is actually executing.
+
+    A patch is only live if the interpreter imported the file it was written to. Editing a
+    file proves nothing about the running app, so the app names its own modules, their
+    paths and their hashes instead of leaving that to inference.
+    """
+    import hashlib
+    import subprocess
+    import sys
+
+    from .services.runtime import manager as runtime_manager_module
+
+    def describe(module) -> str:
+        path = getattr(module, "__file__", "") or "?"
+        try:
+            digest = hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
+        except OSError:
+            digest = "unreadable"
+        return f"{path} sha256:{digest}"
+
+    root = Path(__file__).resolve().parent.parent
+    commit = ""
+    try:
+        commit = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        commit = ""
+    logger.warning("boot identity: app.main = %s", describe(sys.modules[__name__]))
+    logger.warning("boot identity: supervisor = %s", describe(runtime_manager_module))
+    logger.warning(
+        "boot identity: build=%s git=%s executable=%s cwd=%s sys.path[0]=%s",
+        os.environ.get("DAMAR_BUILD") or settings.version,
+        commit or "no-git",
+        sys.executable,
+        os.getcwd(),
+        (sys.path[0] if sys.path else ""),
+    )
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    _log_build_identity()
     init_db()
     _seed()
     _bootstrap_admin()

@@ -135,6 +135,9 @@ class Settings:
     restart_backoff_start: int = field(default_factory=lambda: _env_int("RESTART_BACKOFF_START", 2))
     restart_backoff_max: int = field(default_factory=lambda: _env_int("RESTART_BACKOFF_MAX", 60))
     healthy_uptime_reset: int = field(default_factory=lambda: _env_int("HEALTHY_UPTIME_RESET", 60))
+    # A failure a retry could plausibly fix may loop, but not forever: after this many
+    # consecutive failed starts the bot is parked with one line the owner can act on.
+    bot_failure_ceiling: int = field(default_factory=lambda: _env_int("BOT_FAILURE_CEILING", 8))
 
     # Rate limiting
     rate_limit_per_minute: int = field(default_factory=lambda: _env_int("RATE_LIMIT_PER_MINUTE", 240))
