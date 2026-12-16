@@ -55,6 +55,57 @@ class RuntimeManager:
         self._stopping = threading.Event()
 
     # ---------- helpers ----------
+    # ---------- status that does not lie ----------
+    def _startup_grace(self) -> int:
+        return max(0, int(getattr(settings, "startup_grace_seconds", 120) or 0))
+
+    def _uptime_seconds(self, bot: Bot) -> float:
+        started = bot.last_started_at
+        if started is None:
+            return 0.0
+        return max(0.0, (utcnow() - started).total_seconds())
+
+    def _mark_started(self, db, bot: Bot) -> None:
+        """A live process is "starting", not "running", until it survives the window.
+
+        The app already knows the starting state, so nothing new is invented: the row
+        simply refuses to say running while a slow import could still fail.
+        """
+        bot.last_started_at = utcnow()
+        bot.stopped_at = None
+        bot.restarting_since = None
+        grace = self._startup_grace()
+        if grace <= 0:
+            bot.status = BotStatus.RUNNING
+            bot.status_message = "running"
+            db.commit()
+            self.log(db, bot.id, "system", "bot started")
+            return
+        bot.status = BotStatus.STARTING
+        bot.status_message = f"starting up; watching it for {grace}s before calling it running"
+        db.commit()
+        self.log(db, bot.id, "system", f"process started; watching it for {grace}s before calling it running")
+
+    def _settle_running(self, db, bot: Bot) -> bool:
+        """Promote starting -> running once the process has survived the window."""
+        if bot.status == BotStatus.RUNNING:
+            return True
+        grace = self._startup_grace()
+        uptime = self._uptime_seconds(bot)
+        if uptime < grace:
+            if bot.status != BotStatus.STARTING:
+                bot.status = BotStatus.STARTING
+                bot.status_message = f"starting up; watching it for {grace}s before calling it running"
+                db.commit()
+                self.log(db, bot.id, "system", bot.status_message)
+            return False
+        bot.status = BotStatus.RUNNING
+        bot.status_message = "running"
+        bot.stopped_at = None
+        db.commit()
+        self.log(db, bot.id, "system", f"bot is running (up {int(uptime)}s)")
+        return True
+
     def _lock(self, bot_id: str) -> threading.Lock:
         with self._locks_guard:
             lock = self._locks.get(bot_id)
@@ -184,13 +235,9 @@ class RuntimeManager:
                                 state = probe
                                 break
                     if state.running:
-                        bot.status = BotStatus.RUNNING
-                        bot.status_message = "running"
                         bot.deployed_at = utcnow()
-                        bot.stopped_at = None
-                        bot.last_started_at = utcnow()
-                        db.commit()
-                        self.log(db, bot_id, "system", f"bot is running ({self.runner.name} runtime)")
+                        self._mark_started(db, bot)
+                        self.log(db, bot_id, "system", f"bot process is up ({self.runner.name} runtime)")
                     else:
                         bot.status = BotStatus.ERROR
                         bot.status_message = "process exited right after start"
@@ -282,14 +329,10 @@ class RuntimeManager:
                                 state = probe
                                 break
                         if state.running:
-                            bot.status = BotStatus.RUNNING
-                            bot.status_message = "running"
                             bot.deployed_at = bot.deployed_at or utcnow()
-                            bot.stopped_at = None
-                            bot.restarting_since = None
-                            bot.last_started_at = utcnow()
-                            db.commit()
-                            self.log(db, bot_id, "system", "bot started")
+                            self._mark_started(db, bot)
+                            # "running" is what the caller hears (a process exists); the row
+                            # says starting until the process survives the startup window.
                             return "running"
                         bot.status = BotStatus.ERROR
                         bot.status_message = "process exited right after start"
@@ -720,11 +763,11 @@ class RuntimeManager:
                         self.log(db, bot.id, "stderr", message)
                     continue
                 if state.running:
-                    if bot.status in {BotStatus.QUEUED, BotStatus.INSTALLING, BotStatus.STARTING, BotStatus.RESTARTING}:
-                        bot.status = BotStatus.RUNNING
-                        bot.status_message = "running"
-                        bot.stopped_at = None
-                        db.commit()
+                    if bot.status in {BotStatus.STARTING, BotStatus.RESTARTING}:
+                        # Alive, but it may still be importing: starting -> running only
+                        # after the startup window, so a start that dies inside it never
+                        # showed "running".
+                        self._settle_running(db, bot)
                     try:
                         self._collect_logs(db, bot)
                     except Exception:  # noqa: BLE001
