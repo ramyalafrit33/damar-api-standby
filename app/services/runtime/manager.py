@@ -17,7 +17,9 @@ from .. import accounts
 from ..storage import bot_dir, bot_src_dir
 from .base import BotSpec, ContainerState, ResourceUsage, Runner
 from .docker_runner import DockerRunner
+from .errors import classify
 from .local_runner import LocalRunner
+from .redact import redact
 
 logger = logging.getLogger("damar.runtime")
 settings = get_settings()
@@ -47,6 +49,8 @@ class RuntimeManager:
         self._pending_guard = threading.Lock()
         self._restart_guard = threading.Lock()
         self._restart_timers: dict[str, threading.Timer] = {}
+        self._installing: set[str] = set()
+        self._installing_guard = threading.Lock()
         self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="damar-runtime")
         self._stopping = threading.Event()
 
@@ -75,7 +79,8 @@ class RuntimeManager:
         )
 
     def log(self, db, bot_id: str, stream: str, message: str) -> None:
-        message = (message or "").rstrip()
+        # bot_logs is what the owner's log screen shows, so a credential must never reach it.
+        message = redact((message or "").rstrip())
         if not message:
             return
         db.add(BotLog(bot_id=bot_id, stream=stream, message=message[:8000]))
@@ -236,6 +241,23 @@ class RuntimeManager:
                 except Exception:  # noqa: BLE001 - a restore problem must not block the start path
                     logger.warning("could not restore bot %s from the database", bot_id, exc_info=True)
                 self.runner.prepare_network(spec)
+                if not self._environment_ready(spec):
+                    # A bot with no environment runs on a bare interpreter and dies on its
+                    # first third-party import. Build it off this thread: pip takes minutes
+                    # on a small host and must never block the API or the supervisor.
+                    with self._installing_guard:
+                        already = bot_id in self._installing
+                        if not already:
+                            self._installing.add(bot_id)
+                    if already:
+                        return "installing"
+                    bot.desired_running = True
+                    self._mark(db, bot, BotStatus.INSTALLING, "installing dependencies")
+                    self.log(db, bot_id, "system", "installing dependencies in the background")
+                    with self._pending_guard:
+                        self._pending.add(bot_id)
+                    self._executor.submit(self._install_then_start, bot_id)
+                    return "installing"
                 self._mark(db, bot, BotStatus.STARTING, "starting")
                 try:
                     container_id = self.runner.start(spec)
@@ -360,6 +382,59 @@ class RuntimeManager:
         """Idempotent: leave a live process alone, start one if there is none."""
         return self.start_existing(bot_id)
 
+    # ---------- dependency environment ----------
+    def _environment_ready(self, spec: BotSpec) -> bool:
+        checker = getattr(self.runner, "needs_environment", None)
+        if checker is None:
+            return True
+        try:
+            return not bool(checker(spec))
+        except Exception:  # noqa: BLE001 - an uninspectable environment is not a reason to refuse
+            logger.warning("could not inspect the environment for bot %s", spec.bot_id, exc_info=True)
+            return True
+
+    def _install_then_start(self, bot_id: str) -> None:
+        """Build a bot's environment away from the API thread, then start it."""
+        try:
+            db = self.session_factory()
+            try:
+                bot = db.get(Bot, bot_id)
+                if bot is None:
+                    return
+                spec = self.spec_for(bot)
+                self._mark(db, bot, BotStatus.INSTALLING, "installing dependencies")
+
+                def log_cb(stream: str, line: str) -> None:
+                    self.log(db, bot_id, stream, line)
+
+                try:
+                    self.runner.build(spec, log_cb)
+                except Exception as exc:  # noqa: BLE001 - surfaced to the owner as a failed install
+                    logger.warning("dependency install failed for bot %s", bot_id, exc_info=True)
+                    self.log(db, bot_id, "stderr", f"dependency install failed: {exc}")
+                    self._park(db, bot, "dependency install failed; check requirements.txt", str(exc))
+                    return
+                if not self._environment_ready(spec):
+                    # The install reported success but the environment is still not there.
+                    # Starting would come straight back here and install forever.
+                    self.log(db, bot_id, "stderr", "dependency install finished but the environment is still missing")
+                    self._park(
+                        db,
+                        bot,
+                        "dependency install did not complete; check requirements.txt",
+                        "the environment is still missing after the install",
+                    )
+                    return
+                self._mark(db, bot, BotStatus.STARTING, "dependencies installed; starting")
+            finally:
+                db.close()
+            self.start_existing(bot_id)
+        finally:
+            with self._pending_guard:
+                self._pending.discard(bot_id)
+            with self._installing_guard:
+                self._installing.discard(bot_id)
+
     def remove(self, bot_id: str) -> None:
         with self._lock(bot_id):
             db = self.session_factory()
@@ -392,7 +467,7 @@ class RuntimeManager:
         for ts, stream, text in lines:
             if since is not None and ts <= since:
                 continue
-            db.add(BotLog(bot_id=bot.id, ts=ts, stream=stream, message=text[:8000]))
+            db.add(BotLog(bot_id=bot.id, ts=ts, stream=stream, message=redact(text)[:8000]))
             added += 1
             since = ts
         if added:
@@ -440,15 +515,17 @@ class RuntimeManager:
         return int(min(start * (2 ** max(0, failures)), cap))
 
     def supervise(self) -> None:
-        """Fast liveness pass: bring back any bot the user wants running.
+        """Fast liveness pass: honour a stop, and bring back any bot the user wants running.
 
-        Runs every couple of seconds and looks only at wanted bots whose process is gone,
-        whatever the exit code was - a crash at boot with a network error is restarted
-        like any other exit. Backoff doubles up to the cap and resets after healthy uptime.
+        Runs every couple of seconds. It used to only ever start things, so pressing Stop
+        wrote desired_running=false and left the process running; the stop branch below
+        closes that. A bot whose process is gone is restarted with backoff, unless its own
+        output says the failure cannot be fixed by retrying, or it has failed too often.
         """
         settings = get_settings()
         db = self.session_factory()
         try:
+            self._reconcile_stop(db)
             wanted = db.scalars(select(Bot).where(Bot.desired_running.is_(True))).all()
             now = utcnow()
             for bot in wanted:
@@ -483,7 +560,25 @@ class RuntimeManager:
                         db.commit()
                         self.log(db, bot.id, "system", "healthy for a minute; restart backoff reset")
                     continue
-                # not running: schedule a restart with backoff
+                # Not running and the owner wants it running. Read what the process said
+                # before deciding: a rejected token or a missing package fails the same way
+                # every time, so retrying it every few seconds is a broken button with extra
+                # steps. Only a failure a retry could plausibly fix may loop, and only to a
+                # ceiling.
+                lines = self._failure_lines(bot)
+                terminal, reason = classify(lines)
+                if terminal:
+                    self._park(db, bot, reason, "\n".join(lines[-6:]))
+                    continue
+                ceiling = max(1, int(getattr(settings, "bot_failure_ceiling", 8) or 8))
+                if bot.consecutive_failures >= ceiling:
+                    self._park(
+                        db,
+                        bot,
+                        f"gave up after {bot.consecutive_failures} failed starts; press start to try again",
+                        "\n".join(lines[-6:]),
+                    )
+                    continue
                 delay = self._backoff_seconds(bot.consecutive_failures)
                 bot.consecutive_failures += 1
                 bot.status = BotStatus.RESTARTING
@@ -498,6 +593,78 @@ class RuntimeManager:
                 timer.start()
         finally:
             db.close()
+
+    def _failure_lines(self, bot: Bot) -> list[str]:
+        """The bot's own last words, from the runner, after the last process start."""
+        try:
+            lines = [text for _, _, text in self.runner.logs(self.spec_for(bot), since=None, tail=80)]
+        except Exception:  # noqa: BLE001 - diagnostics must never break supervision
+            logger.warning("could not read the tail of bot %s logs", bot.id, exc_info=True)
+            return []
+        start = -1
+        for index, line in enumerate(lines):
+            if line.startswith("--- process start"):
+                start = index
+        return lines[start + 1:] if start >= 0 else lines
+
+    def _park(self, db, bot: Bot, message: str, detail: str = "") -> None:
+        """Stop wanting a bot that cannot start, and say why in one line a person can act on."""
+        bot.desired_running = False
+        bot.status = BotStatus.ERROR
+        bot.status_message = message[:250]
+        bot.restarting_since = None
+        if detail:
+            bot.last_error = redact(detail)[:2000]
+        db.commit()
+        self.log(db, bot.id, "system", message)
+
+    def _reconcile_stop(self, db) -> None:
+        """The stop branch: a bot its owner no longer wants must actually end.
+
+        Nothing ever stopped a live process on this path, so the Stop button only changed
+        a column while the process kept running.
+        """
+        bots = db.scalars(
+            select(Bot).where(
+                Bot.desired_running.is_(False), Bot.status.in_(list(BotStatus.ACTIVE))
+            )
+        ).all()
+        for bot in bots:
+            with self._pending_guard:
+                if bot.id in self._pending:
+                    continue
+            with self._restart_guard:
+                timer = self._restart_timers.pop(bot.id, None)
+            if timer is not None:
+                timer.cancel()
+            spec = self.spec_for(bot)
+            try:
+                state = self.runner.state(spec)
+            except Exception:  # noqa: BLE001
+                continue
+            if not state.running:
+                # nothing to end; the ordinary pass settles the row
+                continue
+            try:
+                self.runner.stop(spec)
+            except Exception as exc:  # noqa: BLE001 - reported, supervision keeps going
+                logger.warning("stop reconciliation failed for bot %s", bot.id, exc_info=True)
+                self.log(db, bot.id, "system", f"stop requested but the process could not be ended: {exc}")
+                continue
+            try:
+                after = self.runner.state(spec)
+            except Exception:  # noqa: BLE001
+                after = ContainerState()
+            bot.status = BotStatus.STOPPED
+            bot.status_message = "stopped"
+            bot.stopped_at = utcnow()
+            bot.container_id = None
+            bot.consecutive_failures = 0
+            db.commit()
+            if after.running:
+                self.log(db, bot.id, "system", "stop requested, but the process is still alive; will retry")
+            else:
+                self.log(db, bot.id, "system", "stop reconciled: the process has ended")
 
     def _scheduled_restart(self, bot_id: str) -> None:
         with self._restart_guard:

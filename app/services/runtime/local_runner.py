@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 
+import hashlib
 import json
 import os
 import resource
@@ -24,6 +25,7 @@ import psutil
 
 from ...config import get_settings
 from .base import BotSpec, ContainerState, ResourceUsage, Runner
+from .redact import redact
 
 settings = get_settings()
 logger = logging.getLogger(__name__)
@@ -101,9 +103,50 @@ class LocalRunner(Runner):
         return False
 
     def _append_log(self, spec: BotSpec, stream: str, text: str) -> None:
-        record = {"ts": datetime.now(timezone.utc).replace(tzinfo=None).isoformat(), "stream": stream, "line": text}
+        record = {"ts": datetime.now(timezone.utc).replace(tzinfo=None).isoformat(), "stream": stream, "line": redact(text)}
         with self._log_path(spec).open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    # ---------- dependency marker ----------
+    # The environment is keyed to a hash of requirements.txt: an unchanged file never
+    # reinstalls, a changed one does, and a bot with no environment is visible as such
+    # instead of dying on its first third-party import.
+    def _marker_path(self, spec: BotSpec) -> Path:
+        return spec.work_dir / ".deps.json"
+
+    def _read_marker(self, spec: BotSpec) -> dict:
+        try:
+            data = json.loads(self._marker_path(spec).read_text())
+        except (OSError, json.JSONDecodeError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _write_marker(self, spec: BotSpec, data: dict) -> None:
+        try:
+            spec.work_dir.mkdir(parents=True, exist_ok=True)
+            self._marker_path(spec).write_text(json.dumps(data))
+        except OSError:
+            logger.warning("could not write the dependency marker for bot %s", spec.bot_id)
+
+    def requirements_hash(self, spec: BotSpec) -> str:
+        digest = hashlib.sha256()
+        try:
+            digest.update((spec.src_dir / "requirements.txt").read_bytes())
+        except OSError:
+            digest.update(b"<missing>")
+        return digest.hexdigest()
+
+    def needs_environment(self, spec: BotSpec) -> bool:
+        """True when this bot's environment is absent or built for other requirements."""
+        if spec.language == "node":
+            return (spec.src_dir / "package.json").is_file() and not (spec.src_dir / "node_modules").exists()
+        if spec.language != "python":
+            return False
+        if not (spec.src_dir / "requirements.txt").is_file():
+            return False  # nothing declared; the standard library is enough
+        if not (spec.work_dir / "venv" / "bin" / "python").exists():
+            return True
+        return self._read_marker(spec).get("requirements_sha256") != self.requirements_hash(spec)
 
     def build(self, spec: BotSpec, log) -> None:
         if spec.language == "python":
@@ -124,6 +167,10 @@ class LocalRunner(Runner):
             # bot does not need pip inside it, so the install runs from the system pip
             # straight into the bot's own site-packages.
             venv = spec.work_dir / "venv"
+            fingerprint = self.requirements_hash(spec)
+            if venv.exists() and self._read_marker(spec).get("requirements_sha256") == fingerprint:
+                log("system", "dependencies already installed for these requirements; skipping")
+                return
             if not venv.exists():
                 proc = subprocess.run(
                     ["python3", "-m", "venv", "--without-pip", str(venv)],
@@ -155,6 +202,12 @@ class LocalRunner(Runner):
                     raise LocalRunnerError(f"pip install failed: {(proc.stderr or '')[-800:]}")
                 subprocess.run(["find", target, "-name", "__pycache__", "-type", "d", "-prune", "-exec", "rm", "-rf", "{}", "+"],
                                capture_output=True, timeout=120)
+                self._write_marker(spec, {
+                    "requirements_sha256": fingerprint,
+                    "installed_at": datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
+                    "ok": True,
+                })
+                log("system", "dependencies installed for requirements.txt")
             else:
                 log("system", "per-bot environment unavailable; running with the system interpreter")
         elif spec.language == "node" and (spec.src_dir / "package.json").is_file():
@@ -274,7 +327,7 @@ class LocalRunner(Runner):
                 record = {
                     "ts": datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
                     "stream": name,
-                    "line": line.rstrip("\n"),
+                    "line": redact(line.rstrip("\n")),
                 }
                 with log_path.open("a", encoding="utf-8") as fh:
                     fh.write(json.dumps(record, ensure_ascii=False) + "\n")
